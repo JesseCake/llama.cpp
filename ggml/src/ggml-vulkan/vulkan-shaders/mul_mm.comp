@@ -393,6 +393,11 @@ void main() {
     }
 #else
     ACC_TYPEV2 sums[WMITER * TM * WNITER * TN/2];
+#if defined(ACC_F16) && !defined(DOT2_F16) && !defined(DATA_A_F32) && !defined(DATA_A_F16)
+// keep even-k and odd-k partial sums per output so packed fma uses the loaded A and B k pairs without shuffling halves
+#define MM_KPACK
+    ACC_TYPEV2 sums_k[WMITER * TM * WNITER * TN];
+#endif
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
     FLOAT_TYPEV4 cache_a[WMITER * TM];
     FLOAT_TYPEV4 cache_b;
@@ -404,6 +409,11 @@ void main() {
     [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
         sums[i] = ACC_TYPEV2(0.0f, 0.0f);
     }
+#ifdef MM_KPACK
+    [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN; i++) {
+        sums_k[i] = ACC_TYPEV2(0.0f, 0.0f);
+    }
+#endif
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
@@ -471,6 +481,15 @@ void main() {
                     cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
                 #endif
 
+#ifdef MM_KPACK
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                        [[unroll]] for (uint j = 0; j < TM; j++) {
+                            // [WNITER][TN][WMITER][TM] -> [wsic][cc][wsir][j]
+                            const uint k_idx = ((wsic * TN + cc) * WMITER + wsir) * TM + j;
+                            sums_k[k_idx] = fma(ACC_TYPEV2(cache_a[wsir * TM + j]), ACC_TYPEV2(cache_b), sums_k[k_idx]);
+                        }
+                    }
+#else
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                         [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
                             // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
@@ -478,6 +497,7 @@ void main() {
                             sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
                         }
                     }
+#endif
                 }
             }
 
@@ -486,6 +506,12 @@ void main() {
 
         barrier();
     }
+
+#ifdef MM_KPACK
+    [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
+        sums[i] = ACC_TYPEV2(sums_k[2 * i].x + sums_k[2 * i].y, sums_k[2 * i + 1].x + sums_k[2 * i + 1].y);
+    }
+#endif
 
 #if defined(ACC_TYPE_MAX)
 #ifdef COOPMAT
